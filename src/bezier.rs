@@ -1295,14 +1295,18 @@ impl SceneManager {
         }
     }
 
-    pub fn step_and_build(&mut self, dt: f32, width: f32, height: f32) -> FrameViewC {
-        let dt = dt.clamp(0.001, 0.1);
+    pub fn step_and_build(&mut self, dt: f32, width: f32, height: f32, cpu_load: f32) -> FrameViewC {
+        let base_dt = dt.clamp(0.001, 0.1);
+        let load = cpu_load.clamp(0.0, 1.0);
+        // Ambient workload pulse: calm serene drift when idle, livelier sweep when agents crunch.
+        let pulse = 0.65 + 1.05 * load;
+        let sim_dt = (base_dt * pulse).clamp(0.001, 0.16);
         let aspect = if height > 1.0 { width / height } else { 1.6 };
-        self.drift.step(dt);
+        self.drift.step(sim_dt);
         let drift = self.drift.current();
 
         if self.auto_cycle && !self.transition.active {
-            self.cycle_elapsed += dt;
+            self.cycle_elapsed += base_dt;
             if self.cycle_elapsed >= self.cycle_secs {
                 let next = self.pick_next_random();
                 self.start_transition(next, self.blend_secs);
@@ -1313,14 +1317,14 @@ impl SceneManager {
         self.strokes_buf.clear();
 
         if self.transition.active {
-            self.transition.elapsed += dt;
+            self.transition.elapsed += base_dt;
             let raw_t = (self.transition.elapsed / self.transition.duration).clamp(0.0, 1.0);
             let blend = smoothstep(raw_t);
             let target = self.transition.target;
 
             Self::step_mode(
                 self.mode,
-                dt,
+                sim_dt,
                 aspect,
                 drift,
                 &mut self.bezier,
@@ -1335,7 +1339,7 @@ impl SceneManager {
             );
             Self::step_mode(
                 target,
-                dt,
+                sim_dt,
                 aspect,
                 drift,
                 &mut self.bezier,
@@ -1449,7 +1453,7 @@ impl SceneManager {
         } else {
             Self::step_mode(
                 self.mode,
-                dt,
+                sim_dt,
                 aspect,
                 drift,
                 &mut self.bezier,
@@ -1595,7 +1599,7 @@ mod tests {
         for &mode in &Mode::ALL {
             let mut mgr = alloc_scene(Some(mode), false, 30.0, 4.0);
             for _ in 0..10 {
-                let frame = mgr.step_and_build(1.0 / 24.0, 1440.0, 900.0);
+                let frame = mgr.step_and_build(1.0 / 24.0, 1440.0, 900.0, 0.4);
                 assert!(frame.points_len > 0, "mode {mode:?} emitted 0 points");
                 assert!(frame.strokes_len > 0, "mode {mode:?} emitted 0 strokes");
                 let pts = unsafe { core::slice::from_raw_parts(frame.points, frame.points_len) };
@@ -1612,7 +1616,7 @@ mod tests {
         let initial = mgr.mode;
         let mut saw_transition = false;
         for _ in 0..120 {
-            let frame = mgr.step_and_build(1.0 / 24.0, 1440.0, 900.0);
+            let frame = mgr.step_and_build(1.0 / 24.0, 1440.0, 900.0, 0.5);
             assert!(frame.points_len > 0 && frame.strokes_len > 0);
             if mgr.transition.active {
                 saw_transition = true;
@@ -1638,7 +1642,7 @@ mod tests {
 
         // Simulate 150 seconds at 10 Hz (1500 frames) on a 16:10 display.
         for _ in 0..1500 {
-            let frame = mgr.step_and_build(0.1, 1440.0, 900.0);
+            let frame = mgr.step_and_build(0.1, 1440.0, 900.0, 0.4);
             let pts = unsafe { core::slice::from_raw_parts(frame.points, frame.points_len) };
             let stks = unsafe { core::slice::from_raw_parts(frame.strokes, frame.strokes_len) };
             for st in stks {

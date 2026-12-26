@@ -18,6 +18,7 @@ const CLOCK_REALTIME: c_int = 0;
 
 const STATE_PATH_C: &[u8] = b"/tmp/bezier-screensaver.state\0";
 const LOCK_PATH_C: &[u8] = b"/tmp/bezier-screensaver.lock\0";
+const NOTE_PATH_C: &[u8] = b"/tmp/bezier-screensaver.note\0";
 
 #[repr(C)]
 struct Timespec {
@@ -25,8 +26,14 @@ struct Timespec {
     tv_nsec: i64,
 }
 
-pub type StepCallback =
-    extern "C" fn(ctx: *mut c_void, dt: f32, width: f32, height: f32, out_frame: *mut FrameViewC);
+pub type StepCallback = extern "C" fn(
+    ctx: *mut c_void,
+    dt: f32,
+    width: f32,
+    height: f32,
+    cpu_load: f32,
+    out_frame: *mut FrameViewC,
+);
 pub type ToggleCallback = extern "C" fn(ctx: *mut c_void) -> bool;
 pub type ModeCallback = extern "C" fn(ctx: *mut c_void, delta_or_index: i32, absolute: bool);
 pub type FocusCallback = extern "C" fn(ctx: *mut c_void, focused: bool) -> bool;
@@ -42,6 +49,7 @@ unsafe extern "C" {
     fn fork() -> c_int;
     fn setsid() -> c_int;
     fn execv(path: *const c_char, argv: *const *const c_char) -> c_int;
+    fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int;
     fn _exit(status: c_int) -> !;
     fn waitpid(pid: c_int, stat_loc: *mut c_int, options: c_int) -> c_int;
     fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
@@ -60,6 +68,8 @@ unsafe extern "C" {
         dim_fps: u32,
         initially_dimmed: bool,
         low_mem_always: bool,
+        hud_enabled: bool,
+        max_duration_secs: u32,
         ctx: *mut c_void,
         on_step: StepCallback,
         on_toggle_backlight: ToggleCallback,
@@ -182,6 +192,46 @@ pub fn parse_u32(s: &[u8]) -> Option<u32> {
         acc = acc.checked_mul(10)?.checked_add((b - b'0') as u32)?;
     }
     Some(acc)
+}
+
+pub fn parse_duration_secs(s: &[u8]) -> Option<u32> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut total: u64 = 0;
+    let mut num: u64 = 0;
+    let mut saw_digit = false;
+    let mut saw_any = false;
+    for &b in s {
+        if b.is_ascii_digit() {
+            num = num.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+            saw_digit = true;
+            saw_any = true;
+        } else {
+            if !saw_digit {
+                return None;
+            }
+            let mult: u64 = match b.to_ascii_lowercase() {
+                b's' => 1,
+                b'm' => 60,
+                b'h' => 3600,
+                _ => return None,
+            };
+            total = total.checked_add(num.checked_mul(mult)?)?;
+            num = 0;
+            saw_digit = false;
+        }
+    }
+    if !saw_any {
+        return None;
+    }
+    if saw_digit {
+        total = total.checked_add(num)?;
+    }
+    if total == 0 || total > 7 * 86400 {
+        return None;
+    }
+    Some(total as u32)
 }
 
 pub fn parse_f32(s: &[u8]) -> Option<f32> {
@@ -396,17 +446,22 @@ pub struct CaffeinateGuard {
 }
 
 impl CaffeinateGuard {
-    pub fn start(enabled: bool) -> Self {
+    pub fn start(enabled: bool, ac_only: bool) -> Self {
         if !enabled {
             return Self { child_pid: -1 };
         }
         let mut pid_s = StackStr::<16>::new();
         pid_s.push_u32(current_pid());
         let path = b"/usr/bin/caffeinate\0".as_ptr() as *const c_char;
+        let sleep_flag = if ac_only {
+            b"-s\0".as_ptr() as *const c_char
+        } else {
+            b"-i\0".as_ptr() as *const c_char
+        };
         let argv = [
             path,
             b"-d\0".as_ptr() as *const c_char,
-            b"-i\0".as_ptr() as *const c_char,
+            sleep_flag,
             b"-w\0".as_ptr() as *const c_char,
             pid_s.as_c_ptr(),
             ptr::null(),
@@ -666,6 +721,78 @@ pub fn stop_screensaver() -> i32 {
     1
 }
 
+pub fn set_note(text: Option<&[u8]>) -> i32 {
+    match text {
+        None | Some(b"") => {
+            unsafe { unlink(NOTE_PATH_C.as_ptr() as *const c_char) };
+            0
+        }
+        Some(bytes) => {
+            let fd = unsafe {
+                open(
+                    NOTE_PATH_C.as_ptr() as *const c_char,
+                    O_WRONLY | O_CREAT | O_TRUNC,
+                    0o644 as c_int,
+                )
+            };
+            if fd < 0 {
+                write_stderr(b"bezier: failed to write note\n");
+                return 1;
+            }
+            write_fd(fd, bytes);
+            write_fd(fd, b"\n");
+            unsafe { close(fd) };
+            0
+        }
+    }
+}
+
+pub fn run_wrapped_command(cmd_argv: &[*const c_char], restore_brightness: bool) -> i32 {
+    if cmd_argv.is_empty() {
+        write_stderr(b"bezier run: missing command after `--`\n");
+        return 2;
+    }
+    let state = SavedState::load();
+    if restore_brightness {
+        if let Some(api) = Backlight::open() {
+            let level = state
+                .as_ref()
+                .and_then(|s| s.saved_brightness)
+                .filter(|&v| v > 0.05)
+                .unwrap_or(0.5);
+            let _ = api.set(level);
+        }
+    }
+
+    let mut argv = [ptr::null::<c_char>(); 64];
+    let mut n = 0;
+    for &p in cmd_argv {
+        if n + 1 >= argv.len() {
+            break;
+        }
+        argv[n] = p;
+        n += 1;
+    }
+    argv[n] = ptr::null();
+
+    let pid = unsafe { fork() };
+    if pid < 0 {
+        write_stderr(b"bezier run: fork failed\n");
+        return 1;
+    }
+    if pid == 0 {
+        unsafe {
+            execvp(argv[0], argv.as_ptr());
+            _exit(127);
+        }
+    }
+    let code = wait_child(pid);
+    if state.is_some() {
+        let _ = show_screensaver();
+    }
+    code
+}
+
 pub fn open_app(
     app_c: *const c_char,
     app_bytes: &[u8],
@@ -771,6 +898,17 @@ fn ensure_app_fullscreen(app_bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_overnight_durations() {
+        assert_eq!(parse_duration_secs(b"45s"), Some(45));
+        assert_eq!(parse_duration_secs(b"30m"), Some(1800));
+        assert_eq!(parse_duration_secs(b"8h"), Some(28800));
+        assert_eq!(parse_duration_secs(b"1h30m"), Some(5400));
+        assert_eq!(parse_duration_secs(b"120"), Some(120));
+        assert_eq!(parse_duration_secs(b"0s"), None);
+        assert_eq!(parse_duration_secs(b"bad"), None);
+    }
 
     #[test]
     fn instance_lock_prevents_second_holder_until_dropped() {

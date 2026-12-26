@@ -3,13 +3,17 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include <dispatch/dispatch.h>
+#include <fcntl.h>
+#include <mach/mach.h>
 #include <math.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 typedef struct {
     float x;
@@ -41,7 +45,14 @@ typedef struct {
     float color[4];   // RGBA
 } MetalVert;
 
-typedef void (*StepCallback)(void *ctx, float dt, float width, float height, FrameViewC *out_frame);
+typedef void (*StepCallback)(
+    void *ctx,
+    float dt,
+    float width,
+    float height,
+    float cpu_load,
+    FrameViewC *out_frame
+);
 typedef bool (*ToggleCallback)(void *ctx);
 typedef void (*ModeCallback)(void *ctx, int32_t delta_or_index, bool absolute);
 typedef bool (*FocusCallback)(void *ctx, bool focused);
@@ -99,6 +110,64 @@ static void bezier_request_stop(void) {
     });
 }
 
+// --- Lightweight 1 Hz Mach CPU sampler ---
+
+typedef struct {
+    uint64_t prev_active;
+    uint64_t prev_total;
+    bool initialized;
+    float smoothed_load; // 0.0 .. 1.0
+} CpuSampler;
+
+static float cpu_sampler_poll(CpuSampler *s) {
+    host_cpu_load_info_data_t info;
+    mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
+    if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&info, &count) != KERN_SUCCESS) {
+        return s->smoothed_load;
+    }
+    uint64_t user = info.cpu_ticks[CPU_STATE_USER];
+    uint64_t sys = info.cpu_ticks[CPU_STATE_SYSTEM];
+    uint64_t nice = info.cpu_ticks[CPU_STATE_NICE];
+    uint64_t idle = info.cpu_ticks[CPU_STATE_IDLE];
+    uint64_t active = user + sys + nice;
+    uint64_t total = active + idle;
+
+    if (s->initialized && total > s->prev_total) {
+        uint64_t d_active = active - s->prev_active;
+        uint64_t d_total = total - s->prev_total;
+        float instant = (float)((double)d_active / (double)d_total);
+        if (instant < 0.0f) instant = 0.0f;
+        if (instant > 1.0f) instant = 1.0f;
+        s->smoothed_load = s->smoothed_load * 0.65f + instant * 0.35f;
+    }
+    s->prev_active = active;
+    s->prev_total = total;
+    s->initialized = true;
+    return s->smoothed_load;
+}
+
+static size_t read_agent_note(char *buf, size_t cap) {
+    if (cap < 2) return 0;
+    int fd = open("/tmp/bezier-screensaver.note", O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, cap - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    size_t len = (size_t)n;
+    // Strip trailing newlines/spaces and keep single line.
+    for (size_t i = 0; i < len; i++) {
+        if (buf[i] == '\n' || buf[i] == '\r') {
+            len = i;
+            break;
+        }
+    }
+    while (len > 0 && (buf[len - 1] == ' ' || buf[len - 1] == '\t')) {
+        len--;
+    }
+    buf[len] = '\0';
+    return len;
+}
+
 @interface BezierMetalView : NSView <CALayerDelegate>
 @property(nonatomic, strong) id<MTLDevice> device;
 @property(nonatomic, strong) id<MTLCommandQueue> queue;
@@ -106,9 +175,11 @@ static void bezier_request_stop(void) {
 @property(nonatomic, strong) id<MTLBuffer> vbuf;
 @property(nonatomic, assign) size_t vbufCapVerts;
 @property(nonatomic, assign) CGFloat targetScale;
+@property(nonatomic, strong) CATextLayer *hudLayer;
 - (BOOL)setupMetal;
 - (void)setBackingScale:(CGFloat)scale;
 - (void)renderFrame:(const FrameViewC *)frame;
+- (void)updateHudVisible:(BOOL)visible elapsed:(double)elapsed cpuLoad:(float)cpuLoad;
 @end
 
 @implementation BezierMetalView
@@ -128,6 +199,18 @@ static void bezier_request_stop(void) {
         self.wantsLayer = YES;
         self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
         _targetScale = 1.0;
+
+        CATextLayer *hud = [CATextLayer layer];
+        hud.hidden = YES;
+        hud.font = (__bridge CFTypeRef)[NSFont monospacedSystemFontOfSize:12.0 weight:NSFontWeightRegular];
+        hud.fontSize = 12.0;
+        hud.foregroundColor = [[NSColor colorWithWhite:1.0 alpha:0.34] CGColor];
+        hud.alignmentMode = kCAAlignmentLeft;
+        hud.truncationMode = kCATruncationEnd;
+        hud.contentsScale = 2.0;
+        hud.actions = @{@"position": [NSNull null], @"bounds": [NSNull null], @"hidden": [NSNull null], @"string": [NSNull null]};
+        [self.layer addSublayer:hud];
+        _hudLayer = hud;
     }
     return self;
 }
@@ -188,7 +271,6 @@ static void bezier_request_stop(void) {
     pd.vertexDescriptor = vd;
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     pd.colorAttachments[0].blendingEnabled = YES;
-    // Hardware Screen blend: dst + src * (1 - dst) = 1 - (1 - dst)*(1 - src).
     pd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
     pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
     pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceColor;
@@ -201,7 +283,6 @@ static void bezier_request_stop(void) {
         return NO;
     }
 
-    // Pre-allocate unified-memory vertex buffer (shared directly with Apple Silicon GPU).
     self.vbufCapVerts = 65536;
     self.vbuf = [dev newBufferWithLength:self.vbufCapVerts * sizeof(MetalVert)
                                  options:MTLResourceStorageModeShared];
@@ -214,6 +295,9 @@ static void bezier_request_stop(void) {
     CGSize sz = self.bounds.size;
     CGFloat sc = self.targetScale >= 1.0 ? self.targetScale : 1.0;
     metalLayer.contentsScale = sc;
+    if (self.hudLayer) {
+        self.hudLayer.contentsScale = sc;
+    }
     CGSize px = CGSizeMake(fmax(1.0, floor(sz.width * sc)), fmax(1.0, floor(sz.height * sc)));
     if (metalLayer.drawableSize.width != px.width || metalLayer.drawableSize.height != px.height) {
         metalLayer.drawableSize = px;
@@ -228,6 +312,44 @@ static void bezier_request_stop(void) {
 - (void)setFrameSize:(NSSize)newSize {
     [super setFrameSize:newSize];
     [self updateDrawableSize];
+}
+
+- (void)updateHudVisible:(BOOL)visible elapsed:(double)elapsed cpuLoad:(float)cpuLoad {
+    if (!self.hudLayer) return;
+    if (!visible) {
+        self.hudLayer.hidden = YES;
+        return;
+    }
+
+    unsigned long secs = (unsigned long)(elapsed > 0.0 ? elapsed : 0.0);
+    unsigned long hrs = secs / 3600;
+    unsigned long mins = (secs % 3600) / 60;
+    int cpuPct = (int)(cpuLoad * 100.0f + 0.5f);
+    if (cpuPct < 0) cpuPct = 0;
+    if (cpuPct > 100) cpuPct = 100;
+
+    char note[128];
+    size_t noteLen = read_agent_note(note, sizeof(note));
+    char line[256];
+    if (noteLen > 0) {
+        snprintf(line, sizeof(line), "awake %02luh %02lum  ·  cpu %d%%  ·  %s", hrs, mins, cpuPct, note);
+    } else {
+        snprintf(line, sizeof(line), "awake %02luh %02lum  ·  cpu %d%%", hrs, mins, cpuPct);
+    }
+
+    CGSize sz = self.bounds.size;
+    CGFloat hudW = fmin(680.0, fmax(220.0, sz.width - 80.0));
+    CGFloat maxX = fmax(28.0, sz.width - hudW - 28.0);
+    // Gentle drift prevents static pixels even when visible for long stretches.
+    CGFloat x = 28.0 + (maxX - 28.0) * (0.5 + 0.5 * sin(elapsed * 0.043));
+    CGFloat y = 20.0 + 26.0 * (0.5 + 0.5 * sin(elapsed * 0.029));
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.hudLayer.hidden = NO;
+    self.hudLayer.string = [NSString stringWithUTF8String:line];
+    self.hudLayer.frame = CGRectMake(floor(x), floor(y), hudW, 20.0);
+    [CATransaction commit];
 }
 
 - (void)ensureVertCapacity:(size_t)needed {
@@ -262,7 +384,6 @@ static void bezier_request_stop(void) {
         float invW = 2.0f / w;
         float invH = 2.0f / h;
 
-        // Estimate vertex count (6 verts per segment).
         size_t totalSegs = 0;
         for (size_t i = 0; i < frame->strokes_len; i++) {
             uint32_t c = frame->strokes[i].count;
@@ -286,7 +407,6 @@ static void bezier_request_stop(void) {
                 uint32_t n = st->count;
                 uint32_t segs = st->closed ? n : (n - 1);
                 float glowMix = st->glow ? 1.0f : 0.0f;
-                // Expand quad half-width in logical points to accommodate smooth AA + optional glow halo.
                 float hw = st->width * (st->glow ? 2.4f : 1.15f);
 
                 for (uint32_t s = 0; s < segs; s++) {
@@ -307,7 +427,6 @@ static void bezier_request_stop(void) {
                     float nx = (-dy / len) * hw;
                     float ny = (dx / len) * hw;
 
-                    // Tiny miter overlap along tangent prevents hairline cracks at segment corners.
                     float tx = (dx / len) * (st->width * 0.35f);
                     float ty = (dy / len) * (st->width * 0.35f);
                     x0 -= tx;
@@ -315,7 +434,6 @@ static void bezier_request_stop(void) {
                     x1 += tx;
                     y1 += ty;
 
-                    // Convert pixel coords to Metal NDC [-1, 1].
                     float ax0 = (x0 - nx) * invW - 1.0f, ay0 = (y0 - ny) * invH - 1.0f;
                     float ax1 = (x0 + nx) * invW - 1.0f, ay1 = (y0 + ny) * invH - 1.0f;
                     float bx0 = (x1 - nx) * invW - 1.0f, by0 = (y1 - ny) * invH - 1.0f;
@@ -365,7 +483,11 @@ static void bezier_request_stop(void) {
 @property(nonatomic, assign) double dimInterval;
 @property(nonatomic, assign) BOOL isDimmed;
 @property(nonatomic, assign) BOOL lowMemAlways;
+@property(nonatomic, assign) BOOL hudEnabled;
+@property(nonatomic, assign) double maxDurationSecs;
+@property(nonatomic, assign) double startedAt;
 @property(nonatomic, assign) double lastTick;
+@property(nonatomic, assign) double lastTelemetry;
 @property(nonatomic, assign) BOOL cursorHidden;
 @property(nonatomic, assign) void *cbCtx;
 @property(nonatomic, assign) StepCallback onStep;
@@ -373,6 +495,7 @@ static void bezier_request_stop(void) {
 @property(nonatomic, assign) ModeCallback onModeChange;
 @property(nonatomic, assign) FocusCallback onFocusChange;
 - (void)applyDimState:(BOOL)dimmed;
+- (void)toggleHud;
 @end
 
 @interface BezierWindow : NSWindow
@@ -430,6 +553,12 @@ static void bezier_request_stop(void) {
             }
             return;
         }
+        if (ch == 'h' || ch == 'H') {
+            if (del) {
+                [del toggleHud];
+            }
+            return;
+        }
         if (ch == 'm' || ch == 'M') {
             if (del && del.onModeChange) {
                 del.onModeChange(del.cbCtx, 1, false);
@@ -451,6 +580,8 @@ static void bezier_request_stop(void) {
     dispatch_source_t _sigInt;
     dispatch_source_t _sigTerm;
     dispatch_source_t _sigHup;
+    dispatch_source_t _deadlineTimer;
+    CpuSampler _cpu;
 }
 
 - (void)setCursorHiddenState:(BOOL)hide {
@@ -494,14 +625,26 @@ static void bezier_request_stop(void) {
     }
 }
 
+- (void)refreshHudNow {
+    double now = monotonic_seconds();
+    BOOL show = self.hudEnabled && !self.isDimmed;
+    [self.view updateHudVisible:show elapsed:(now - self.startedAt) cpuLoad:_cpu.smoothed_load];
+}
+
 - (void)applyDimState:(BOOL)dimmed {
     BOOL changed = (self.isDimmed != dimmed);
     self.isDimmed = dimmed;
     [self.view setBackingScale:[self targetBackingScale]];
+    [self refreshHudNow];
     if (changed && self.timer) {
         [self startTimer];
         [self tick:nil];
     }
+}
+
+- (void)toggleHud {
+    self.hudEnabled = !self.hudEnabled;
+    [self refreshHudNow];
 }
 
 - (void)fitToScreen {
@@ -522,10 +665,17 @@ static void bezier_request_stop(void) {
     float dt = (float)(now - self.lastTick);
     self.lastTick = now;
 
+    // Poll Mach CPU stats & update whisper HUD at ~1 Hz.
+    if (now - self.lastTelemetry >= 1.0 || !_cpu.initialized) {
+        self.lastTelemetry = now;
+        cpu_sampler_poll(&_cpu);
+        [self refreshHudNow];
+    }
+
     if (self.onStep && self.view) {
         CGRect b = self.view.bounds;
         FrameViewC frame = {0};
-        self.onStep(self.cbCtx, dt, (float)b.size.width, (float)b.size.height, &frame);
+        self.onStep(self.cbCtx, dt, (float)b.size.width, (float)b.size.height, _cpu.smoothed_load, &frame);
         [self.view renderFrame:&frame];
     }
 }
@@ -543,9 +693,24 @@ static void bezier_request_stop(void) {
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
 
+    self.startedAt = monotonic_seconds();
+    self.lastTelemetry = 0.0;
+    memset(&_cpu, 0, sizeof(_cpu));
+    cpu_sampler_poll(&_cpu);
+
     _sigInt = [self watchSignal:SIGINT];
     _sigTerm = [self watchSignal:SIGTERM];
     _sigHup = [self watchSignal:SIGHUP];
+
+    if (self.maxDurationSecs > 0.0) {
+        _deadlineTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        uint64_t ns = (uint64_t)(self.maxDurationSecs * (double)NSEC_PER_SEC);
+        dispatch_source_set_timer(_deadlineTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ns), DISPATCH_TIME_FOREVER, NSEC_PER_SEC);
+        dispatch_source_set_event_handler(_deadlineTimer, ^{
+            bezier_request_stop();
+        });
+        dispatch_resume(_deadlineTimer);
+    }
 
     NSScreen *screen = [NSScreen mainScreen];
     if (!screen) {
@@ -587,6 +752,7 @@ static void bezier_request_stop(void) {
 #pragma clang diagnostic pop
 
     [self setCursorHiddenState:YES];
+    [self refreshHudNow];
     [self tick:nil];
     [self startTimer];
 }
@@ -602,6 +768,7 @@ static void bezier_request_stop(void) {
         self.isDimmed = nowDimmed ? YES : NO;
         [self.view setBackingScale:[self targetBackingScale]];
     }
+    [self refreshHudNow];
     [self tick:nil];
     [self startTimer];
 }
@@ -628,6 +795,7 @@ static void bezier_request_stop(void) {
     if (_sigInt) dispatch_source_cancel(_sigInt);
     if (_sigTerm) dispatch_source_cancel(_sigTerm);
     if (_sigHup) dispatch_source_cancel(_sigHup);
+    if (_deadlineTimer) dispatch_source_cancel(_deadlineTimer);
 }
 
 @end
@@ -637,6 +805,8 @@ void bezier_app_run(
     uint32_t dim_fps,
     bool initially_dimmed,
     bool low_mem_always,
+    bool hud_enabled,
+    uint32_t max_duration_secs,
     void *ctx,
     StepCallback on_step,
     ToggleCallback on_toggle_backlight,
@@ -652,6 +822,8 @@ void bezier_app_run(
         delegate.dimInterval = 1.0 / (double)(dim_fps > 0 ? dim_fps : 2);
         delegate.isDimmed = initially_dimmed ? YES : NO;
         delegate.lowMemAlways = low_mem_always ? YES : NO;
+        delegate.hudEnabled = hud_enabled ? YES : NO;
+        delegate.maxDurationSecs = (double)max_duration_secs;
         delegate.cbCtx = ctx;
         delegate.onStep = on_step;
         delegate.onToggleBacklight = on_toggle_backlight;

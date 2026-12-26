@@ -26,6 +26,9 @@ struct Config {
     fps: u32,
     dim_fps: u32,
     low_mem: bool,
+    hud: bool,
+    ac_only: bool,
+    max_duration_secs: u32,
     trails: usize,
     brightness: Option<f32>,
     caffeinate: bool,
@@ -41,6 +44,9 @@ impl Default for Config {
             fps: 24,
             dim_fps: 2,
             low_mem: false,
+            hud: true,
+            ac_only: false,
+            max_duration_secs: 0,
             trails: 26,
             brightness: Some(0.0),
             caffeinate: true,
@@ -58,13 +64,14 @@ extern "C" fn on_step(
     dt: f32,
     width: f32,
     height: f32,
+    cpu_load: f32,
     out_frame: *mut FrameViewC,
 ) {
     if ctx.is_null() || out_frame.is_null() {
         return;
     }
     let state = unsafe { &mut *(ctx as *mut AppState) };
-    let frame = state.scene.step_and_build(dt, width, height);
+    let frame = state.scene.step_and_build(dt, width, height, cpu_load);
     unsafe {
         *out_frame = frame;
     }
@@ -99,28 +106,34 @@ extern "C" fn on_focus_change(ctx: *mut c_void, focused: bool) -> bool {
 }
 
 const HELP_TEXT: &[u8] = b"\
-bezier - ultra-compact no_std Rust + Metal GPU fullscreen math screensaver
+bezier - 100 KB no_std Rust + Metal fullscreen screensaver for overnight agent runs
 
 USAGE:
-  bezier [OPTIONS]                 Run fullscreen screensaver (foreground)
+  bezier [OPTIONS]                 Run fullscreen screensaver (single-instance)
   bezier start [OPTIONS]           Start screensaver detached in background
-  bezier show                      Bring running screensaver back to front
+  bezier show                      Bring running screensaver back to front & re-dim
   bezier stop                      Stop running screensaver & restore brightness
+  bezier note <TEXT | --clear>     Set/clear subtle whisper shown when peeking
+  bezier run [--bright] -- <CMD...>
+                                   Run any command, then return to bezier on exit
   bezier open <APP> [FLAGS] [-- <ARGS>...]
                                    Open an app (e.g. Blender, Google Chrome),
                                    optionally fullscreen & wait, then return
 
 SCREENSAVER OPTIONS:
-  --mode <MODE>                    random | cycle | bezier | superformula | attractor |
+  --mode <MODE>                    random | bezier | superformula | attractor |
                                    lissajous | maurer | epicycle | pendulum (default: random)
   --cycle-secs <N>                 Seconds per mode before morphing (default: 25)
   --blend-secs <N>                 Duration of morph & blend transition (default: 4.5)
+  --for <DUR>                      Auto-exit after duration (e.g. 8h, 90m, 1h30m)
+  --ac-only                        Only prevent system sleep on AC power (caffeinate -s)
   --no-dim                         Keep current display backlight (default dims to 0.0)
   --brightness <0.0..1.0>          Set explicit backlight level while running
-  --no-caffeinate                  Do not run `caffeinate -d -i` (default: enabled)
+  --no-caffeinate                  Do not run caffeinate (default: enabled)
+  --no-hud                         Hide subtle awake/cpu/note whisper when visible
   --fps <N>                        Frame rate when visible (default: 24, range: 5..60)
   --dim-fps <N>                    Frame rate when backlight is 0 (default: 2, range: 1..30)
-  --low-mem                        Always use 1x Metal drawable scale (default: 1x dimmed, Retina visible)
+  --low-mem                        Always use 1x Metal drawable scale
   --trails <N>                     Trailing curve count (default: 26, range: 4..60)
   -h, --help                       Show this help
 
@@ -131,9 +144,9 @@ OPEN SUBCOMMAND FLAGS:
 
 CONTROLS WHILE RUNNING:
   Esc / q / Cmd+Q / Ctrl+C         Quit and restore backlight & stop caffeinate
-  Tab / m / Left / Right           Switch to next / previous math mode live
-  1..7                             Jump directly to mode 1..7
+  Tab / m / Left / Right / 1..7    Smoothly morph between the 7 math modes
   Space / b                        Toggle display backlight between 0 and saved level
+  h                                Toggle subtle awake/cpu/note whisper overlay
 ";
 
 fn arg_bytes<'a>(ptr: *const c_char) -> &'a [u8] {
@@ -168,6 +181,12 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
         if first == b"stop" {
             return sys::stop_screensaver();
         }
+        if first == b"note" || first == b"status" {
+            return handle_note(&args[1..]);
+        }
+        if first == b"run" {
+            return handle_run(&args[1..]);
+        }
         if first == b"open" {
             return handle_open(&args[1..]);
         }
@@ -185,6 +204,48 @@ pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
 
     run_screensaver(cfg);
     0
+}
+
+fn handle_note(args: &[*const c_char]) -> i32 {
+    if args.is_empty() {
+        return sys::set_note(None);
+    }
+    let first = arg_bytes(args[0]);
+    if first == b"--clear" || first == b"-c" || first == b"clear" {
+        return sys::set_note(None);
+    }
+    let mut joined = sys::StackStr::<200>::new();
+    for (idx, &ptr) in args.iter().enumerate() {
+        if idx > 0 {
+            joined.push_bytes(b" ");
+        }
+        joined.push_bytes(arg_bytes(ptr));
+    }
+    sys::set_note(Some(joined.as_bytes()))
+}
+
+fn handle_run(args: &[*const c_char]) -> i32 {
+    let mut restore_brightness = false;
+    let mut idx = 0;
+    while idx < args.len() {
+        let s = arg_bytes(args[idx]);
+        if s == b"--" {
+            idx += 1;
+            break;
+        } else if s == b"--bright" || s == b"--restore-brightness" {
+            restore_brightness = true;
+            idx += 1;
+        } else if s == b"-h" || s == b"--help" {
+            sys::write_stdout(HELP_TEXT);
+            return 0;
+        } else if !s.starts_with(b"-") {
+            break;
+        } else {
+            sys::write_stderr(b"bezier run: unknown flag (use `--bright` or `-- <cmd>`)\n");
+            return 2;
+        }
+    }
+    sys::run_wrapped_command(&args[idx..], restore_brightness)
 }
 
 fn handle_open(args: &[*const c_char]) -> i32 {
@@ -283,6 +344,18 @@ fn parse_config(args: &[*const c_char]) -> Result<Config, &'static [u8]> {
                 .ok_or(&b"--blend-secs requires a number"[..])?;
             let v = sys::parse_f32(s).ok_or(&b"invalid --blend-secs value"[..])?;
             cfg.blend_secs = v.clamp(0.5, 15.0);
+        } else if a == b"--for" {
+            i += 1;
+            let s = args
+                .get(i)
+                .map(|&p| arg_bytes(p))
+                .ok_or(&b"--for requires a duration (e.g. 8h, 90m)"[..])?;
+            cfg.max_duration_secs =
+                sys::parse_duration_secs(s).ok_or(&b"invalid --for duration"[..])?;
+        } else if a == b"--ac-only" {
+            cfg.ac_only = true;
+        } else if a == b"--no-hud" {
+            cfg.hud = false;
         } else if a == b"--no-dim" {
             cfg.brightness = None;
         } else if a == b"--brightness" {
@@ -330,7 +403,6 @@ fn parse_config(args: &[*const c_char]) -> Result<Config, &'static [u8]> {
 }
 
 fn run_screensaver(cfg: Config) {
-    // Kernel-enforced single instance: if another bezier holds the lock, bring it to front and exit.
     let Some(_instance_lock) = InstanceLock::try_acquire() else {
         if !sys::activate_existing_if_running() {
             sys::write_stdout(b"bezier already running\n");
@@ -338,12 +410,11 @@ fn run_screensaver(cfg: Config) {
         return;
     };
 
-    let _caffeinate = CaffeinateGuard::start(cfg.caffeinate);
+    let _caffeinate = CaffeinateGuard::start(cfg.caffeinate, cfg.ac_only);
     let backlight = BacklightGuard::new(cfg.brightness);
     let _state = StateGuard::write(backlight.saved_level(), cfg.brightness);
     let initially_dimmed = backlight.is_dimmed();
 
-    // Allocate AppState once (zeroed) via libc calloc so large fixed scratch buffers stay off the stack.
     let raw = unsafe { sys::calloc(1, core::mem::size_of::<AppState>()) as *mut AppState };
     if raw.is_null() {
         return;
@@ -365,6 +436,8 @@ fn run_screensaver(cfg: Config) {
             cfg.dim_fps,
             initially_dimmed,
             cfg.low_mem,
+            cfg.hud,
+            cfg.max_duration_secs,
             raw as *mut c_void,
             on_step,
             on_toggle_backlight,
@@ -372,7 +445,6 @@ fn run_screensaver(cfg: Config) {
             on_focus_change,
         );
 
-        // Explicitly drop BacklightGuard (restores brightness) before freeing AppState.
         core::ptr::drop_in_place(&mut (*raw).backlight);
         sys::free(raw as *mut c_void);
     }
