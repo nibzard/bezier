@@ -1,6 +1,8 @@
 # bezier
 
-**A ~100 KB `#![no_std]` Rust + Metal GPU fullscreen screensaver built for overnight AI agent runs on macOS.**
+**A ~119 KB `#![no_std]` Rust + Metal GPU fullscreen screensaver built for overnight AI agent runs on macOS.**
+
+![bezier Metal GPU screensaver with subtle agent status whisper](assets/preview.png)
 
 > **Give this to your agent:**
 > ```text
