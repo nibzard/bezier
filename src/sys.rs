@@ -8,11 +8,16 @@ const SIGTERM: c_int = 15;
 const SIGKILL: c_int = 9;
 const O_RDONLY: c_int = 0;
 const O_WRONLY: c_int = 1;
+const O_RDWR: c_int = 2;
 const O_CREAT: c_int = 0x0200;
 const O_TRUNC: c_int = 0x0400;
+const O_CLOEXEC: c_int = 0x0100_0000;
+const LOCK_EX: c_int = 2;
+const LOCK_NB: c_int = 4;
 const CLOCK_REALTIME: c_int = 0;
 
 const STATE_PATH_C: &[u8] = b"/tmp/bezier-screensaver.state\0";
+const LOCK_PATH_C: &[u8] = b"/tmp/bezier-screensaver.lock\0";
 
 #[repr(C)]
 struct Timespec {
@@ -43,6 +48,7 @@ unsafe extern "C" {
     fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
     fn close(fd: c_int) -> c_int;
+    fn flock(fd: c_int, operation: c_int) -> c_int;
     fn dup2(fd1: c_int, fd2: c_int) -> c_int;
     fn unlink(path: *const c_char) -> c_int;
     fn usleep(usec: c_uint) -> c_int;
@@ -513,19 +519,74 @@ impl Drop for StateGuard {
     }
 }
 
-// --- Subcommands ---
+pub struct InstanceLock {
+    fd: c_int,
+}
 
-pub fn start_detached(forward_argv: &[*const c_char]) -> i32 {
+impl InstanceLock {
+    /// Atomically acquires a process-exclusive advisory lock via `flock(LOCK_EX | LOCK_NB)`.
+    /// `O_CLOEXEC` ensures child processes (like `caffeinate`) never inherit the lock.
+    pub fn try_acquire() -> Option<Self> {
+        Self::try_acquire_at(LOCK_PATH_C)
+    }
+
+    fn try_acquire_at(path_c: &[u8]) -> Option<Self> {
+        let fd = unsafe {
+            open(
+                path_c.as_ptr() as *const c_char,
+                O_RDWR | O_CREAT | O_CLOEXEC,
+                0o644 as c_int,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        if unsafe { flock(fd, LOCK_EX | LOCK_NB) } != 0 {
+            unsafe { close(fd) };
+            return None;
+        }
+        Some(Self { fd })
+    }
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            unsafe { close(self.fd) };
+        }
+    }
+}
+
+pub fn activate_existing_if_running() -> bool {
     if let Some(st) = SavedState::load() {
         if let Some(pid) = st.pid {
             let _ = unsafe { bezier_activate_pid(pid as i32) };
+            if let Some(dim) = st.dim_target {
+                if let Some(api) = Backlight::open() {
+                    let _ = api.set(dim);
+                }
+            }
             let mut msg = StackStr::<96>::new();
             msg.push_bytes(b"bezier already running (pid ");
             msg.push_u32(pid);
             msg.push_bytes(b"); brought to front\n");
             write_stdout(msg.as_bytes());
-            return 0;
+            return true;
         }
+    }
+    false
+}
+
+// --- Subcommands ---
+
+pub fn start_detached(forward_argv: &[*const c_char]) -> i32 {
+    if activate_existing_if_running() {
+        return 0;
+    }
+    // Also probe the OS lock in case another instance is still starting up before writing state.
+    if InstanceLock::try_acquire().is_none() {
+        write_stdout(b"bezier already running\n");
+        return 0;
     }
 
     let mut exe_buf = [0u8; 1024];
@@ -705,4 +766,25 @@ fn ensure_app_fullscreen(app_bytes: &[u8]) {
     ];
     let pid = spawn_exec(path, &argv, false, true);
     let _ = wait_child(pid);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instance_lock_prevents_second_holder_until_dropped() {
+        let path = b"/tmp/bezier-test-single-instance.lock\0";
+        let first = InstanceLock::try_acquire_at(path);
+        assert!(first.is_some(), "first lock acquisition must succeed");
+        assert!(
+            InstanceLock::try_acquire_at(path).is_none(),
+            "second concurrent lock acquisition must fail"
+        );
+        drop(first);
+        let after_drop = InstanceLock::try_acquire_at(path);
+        assert!(after_drop.is_some(), "lock must be acquirable after drop");
+        drop(after_drop);
+        unsafe { unlink(path.as_ptr() as *const c_char) };
+    }
 }

@@ -10,7 +10,7 @@ use core::ffi::{CStr, c_char, c_void};
 use core::ffi::c_int;
 
 use bezier::{FrameViewC, Mode, SceneManager, eq_ascii_ci};
-use sys::{BacklightGuard, CaffeinateGuard, StateGuard};
+use sys::{BacklightGuard, CaffeinateGuard, InstanceLock, StateGuard};
 
 #[cfg(not(test))]
 #[panic_handler]
@@ -330,6 +330,14 @@ fn parse_config(args: &[*const c_char]) -> Result<Config, &'static [u8]> {
 }
 
 fn run_screensaver(cfg: Config) {
+    // Kernel-enforced single instance: if another bezier holds the lock, bring it to front and exit.
+    let Some(_instance_lock) = InstanceLock::try_acquire() else {
+        if !sys::activate_existing_if_running() {
+            sys::write_stdout(b"bezier already running\n");
+        }
+        return;
+    };
+
     let _caffeinate = CaffeinateGuard::start(cfg.caffeinate);
     let backlight = BacklightGuard::new(cfg.brightness);
     let _state = StateGuard::write(backlight.saved_level(), cfg.brightness);
